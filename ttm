@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Record and recover small Bash setup workspaces."""
+import argparse
+import io
+import os
+import shlex
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import uuid
+from pathlib import Path
+
+STORE = Path(os.environ.get("TTM_HOME", "~/.local/state/ttm")).expanduser().resolve()
+CLI = Path(__file__).resolve()
+
+
+def snapshot(root):
+    """Archive regular files and directories, excluding repository metadata."""
+    def include(info):
+        if ".git" in Path(info.name).parts or not (info.isfile() or info.isdir()):
+            return None
+        return info
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", dereference=False) as archive:
+        archive.add(root, arcname=".", filter=include)
+    return buf.getvalue()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest="action", required=True)
+    subs.add_parser("session", help="start recording interactive Bash in this directory")
+    search = subs.add_parser("timeline", help="list steps matching command or directory")
+    search.add_argument("query", nargs="?", default="")
+    for action in ("rollback", "replay"):
+        sub = subs.add_parser(action)
+        sub.add_argument("step", type=int)
+        sub.add_argument("destination", type=Path, help="new directory for recovered files")
+    capture = subs.add_parser("_capture")
+    capture.add_argument("status", type=int)
+    capture.add_argument("command")
+    args = parser.parse_args()
+    STORE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    old_mask = os.umask(0o077)
+    try:
+        db = sqlite3.connect(STORE / "timeline.db", timeout=30)
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, root TEXT, cwd TEXT, state BLOB);
+            CREATE TABLE IF NOT EXISTS steps(id INTEGER PRIMARY KEY, session TEXT, at TEXT,
+                cwd TEXT, command TEXT, status INTEGER, state BLOB);
+        """)
+    finally:
+        os.umask(old_mask)
+
+    if args.action == "session":
+        root = Path.cwd()
+        if STORE.is_relative_to(root):
+            parser.error("set TTM_HOME outside the recorded directory")
+        session = uuid.uuid4().hex
+        with db:
+            db.execute("INSERT INTO sessions VALUES(?,?,?,?)",
+                       (session, str(root), str(root), snapshot(root)))
+        # A private rcfile keeps user history and prompt integrations independent.
+        with tempfile.NamedTemporaryFile(mode="w") as rc:
+            rc.write("""
+HISTFILE=/dev/null
+HISTCONTROL=
+HISTIGNORE=
+HISTSIZE=10000
+set -o history
+shopt -s cmdhist lithist
+_ttm_last=0
+_ttm_prompt() {
+    local status=$? line number command
+    line=$(HISTTIMEFORMAT= builtin history 1)
+    if [[ $line =~ ^[[:space:]]*([0-9]+)[[:space:]]+(.*)$ ]]; then
+        number=${BASH_REMATCH[1]}
+        command=${BASH_REMATCH[2]}
+        if [[ $number != "$_ttm_last" ]]; then
+            "$TTM_CLI" _capture "$status" "$command" && _ttm_last=$number
+        fi
+    fi
+    return "$status"
+}
+PROMPT_COMMAND=_ttm_prompt
+PS1='ttm:\\w\\$ '
+builtin history -c
+""")
+            rc.flush()
+            env = dict(os.environ, TTM_CLI=str(CLI), TTM_SESSION=session, TTM_HOME=str(STORE))
+            return subprocess.call(["bash", "--noprofile", "--rcfile", rc.name, "-i"], env=env)
+    if args.action == "_capture":
+        session = os.environ["TTM_SESSION"]
+        root, = db.execute("SELECT root FROM sessions WHERE id=?", (session,)).fetchone()
+        state = snapshot(root)
+        with db:
+            db.execute("""INSERT INTO steps(session,at,cwd,command,status,state)
+                SELECT id,strftime('%Y-%m-%dT%H:%M:%fZ','now'),cwd,?,?,state
+                FROM sessions WHERE id=?""", (args.command, args.status, session))
+            db.execute("UPDATE sessions SET state=?,cwd=? WHERE id=?", (state, os.getcwd(), session))
+    elif args.action == "timeline":
+        for row in db.execute("""SELECT id,at,session,status,cwd,command FROM steps
+                WHERE instr(lower(command),lower(?)) OR instr(lower(cwd),lower(?))
+                ORDER BY id""", (args.query, args.query)):
+            print(*row, sep="\t")
+    else:
+        record = db.execute("""SELECT steps.state,root,steps.cwd,command FROM steps
+            JOIN sessions ON sessions.id=steps.session WHERE steps.id=?""", (args.step,)).fetchone()
+        if record is None:
+            parser.error("unknown step")
+        state, root, cwd, command = record
+        if args.action == "replay":
+            if not Path(cwd).is_relative_to(root):
+                parser.error("the command ran outside the recorded workspace")
+            print("Run in recovered workspace:", shlex.quote(command))
+            if input("Type replay to execute: ") != "replay":
+                return 1
+        args.destination.mkdir(mode=0o700)
+        with tarfile.open(fileobj=io.BytesIO(state)) as archive:
+            archive.extractall(args.destination, filter="data")
+        if args.action == "replay":
+            return subprocess.call(["bash", "-c", command],
+                                   cwd=args.destination / Path(cwd).relative_to(root))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, sqlite3.Error, tarfile.TarError, EOFError) as error:
+        sys.exit(str(error))
